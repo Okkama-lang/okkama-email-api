@@ -1,0 +1,132 @@
+module fake;
+
+// A fake of the Postmark API for the tests: /email, /email/withTemplate and
+// the outbound message search, with the server token server-token.
+// Scenarios: a recipient inactive@… answers 422 (406); a sender
+// unknown@… 422 (400); a template other than welcome or 7 answers 422
+// (1101); the subject "rate" answers 429, "boom" 500 without sending, and
+// "slow" sends, then stalls two seconds before answering.
+
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/status" take StatusCode;
+import "http/body" take BytesBody;
+import "json" take Json, JsonField, ParsedJson;
+import "url/query" take ParsedQuery, QueryParameters;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+import "time/clock" take Timing;
+import "time/duration" take Duration;
+
+// The fake API.
+object FakePostmark does Handling {
+    has clock is Timing;
+    has sent is Atomic<@Json>;
+    has posts is Atomic<@string>;
+
+    // A fake that waits on clock when it stalls.
+    FakePostmark(clock is Timing) {
+        self.clock = clock;
+        let none_sent is @Json = [];
+        let none_posted is @string = [];
+        sent = Atomic(none_sent);
+        posts = Atomic(none_posted);
+    }
+
+    // The bodies posted so far.
+    posts() is @string {
+        posts.value();
+    }
+
+    // Answers by path and body.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.text(1048576);
+        let headers = request::Head::headers;
+        let target = request::Head::target;
+        let path = target.path();
+        if (headers.maybe("X-Postmark-Server-Token").text() else "") != "server-token" {
+            return self.json(
+                401,
+                "{\"ErrorCode\":10,\"Message\":\"No Account or Server API tokens were supplied in the HTTP headers.\"}"
+            );
+        }
+        if path == "/messages/outbound" {
+            return self.search(ParsedQuery(target.query() else "").parameters());
+        }
+        posts.replace(posts.value() + [body]);
+        let email = ParsedJson(body).root();
+        let to = email.text("To");
+        let subject = email.maybe("Subject").text() else "";
+        if to.starts_with("inactive@") {
+            return self.json(
+                422,
+                "{\"ErrorCode\":406,\"Message\":\"You tried to send to recipient(s) that have been marked as inactive.\"}"
+            );
+        }
+        if email.text("From").starts_with("unknown@") {
+            return self.json(
+                422,
+                "{\"ErrorCode\":400,\"Message\":\"The 'From' address you supplied is not a Sender Signature on your account.\"}"
+            );
+        }
+        if path == "/email/withTemplate"
+            && (email.maybe("TemplateAlias").text() else "") != "welcome"
+            && (email.maybe("TemplateId").int() else 0) != 7 {
+            return self.json(
+                422,
+                "{\"ErrorCode\":1101,\"Message\":\"The template was not found.\"}"
+            );
+        }
+        if subject == "rate" {
+            return self.json(429, "{\"ErrorCode\":0,\"Message\":\"Rate limit exceeded\"}");
+        }
+        if subject == "boom" {
+            return self.json(500, "{\"ErrorCode\":0,\"Message\":\"Internal server error\"}");
+        }
+        let id = "msg-" + (sent.value().size() + 1).string();
+        sent.replace(sent.value() + [email.merged(Json(JsonField("MessageID", id)))]);
+        if subject == "slow" {
+            await clock.wait(Duration(seconds: 2.rat()));
+        }
+        self.json(
+            200,
+            "{\"To\":\"" + to + "\",\"SubmittedAt\":\"2026-12-11T10:00:00Z\",\"MessageID\":\"" +
+                id + "\",\"ErrorCode\":0,\"Message\":\"OK\"}"
+        );
+    }
+
+    hidden search(filters is QueryParameters) is HandlingResult {
+        let found is @Json = sent.value().filter() -> email {
+            let recipient = filters.maybe("recipient").text() else "";
+            let tag = filters.maybe("tag").text() else "";
+            let marked = filters.maybe("metadata_send_id").text() else "";
+            let metadata = if email.has("Metadata"): email.get("Metadata") else: Json(fields: []);
+            (recipient == "" || email.text("To") == recipient)
+                && (tag == "" || (email.maybe("Tag").text() else "") == tag)
+                && (marked == "" || (metadata.maybe("send_id").text() else "") == marked);
+        }.map() -> email {
+            Json(
+                JsonField("MessageID", email.text("MessageID")),
+                JsonField("Recipients", Json(items: [Json(email.text("To"))])),
+                JsonField("Subject", email.maybe("Subject").text() else ""),
+                JsonField("Status", "Sent"),
+                JsonField("ReceivedAt", "2026-12-11T10:00:00Z")
+            );
+        };
+        self.json(
+            200,
+            Json(JsonField("TotalCount", found.size()), JsonField("Messages", Json(items: found)))
+                .string()
+        );
+    }
+
+    hidden json(status is int, text is string) is HandlingResult {
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(bytes: Utf8Encoded(text).bytes(), media_type: "application/json")
+            )
+        );
+    }
+}

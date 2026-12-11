@@ -1,0 +1,954 @@
+module mailapi/postmark;
+
+// Transactional email through Postmark (https://postmarkapp.com/developer):
+// text and HTML messages, templates, attachments, the provider's message id,
+// a search of what was sent, and bounce and delivery webhooks.
+//
+//     let postmark = Postmark(token: Environment().text("POSTMARK_SERVER_TOKEN"));
+//     let sent = await postmark.send(
+//         Email(from: "shop@example.com", to: "ada@example.com", subject: "Your order", text: "Thanks!")
+//     );
+//     sent.message_id();
+//
+// A send is never repeated by this package. When its outcome is unknown (no
+// answer in time, a lost connection, a 5xx) send() throws
+// PostmarkFailure.unknown: the message may or may not have gone out. Give each
+// send a metadata field of your own (send_id) and look it up with sent()
+// before deciding to send again. The token goes only in the
+// X-Postmark-Server-Token header and never into a failure.
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/body" take JsonBody, TextBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "url/query" take QueryParameter, QueryParameters;
+import "encoding/base64" take Base64Encoded;
+import "encoding/utf" take Utf8Encoded;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "time/clock" take Timing, SystemClock;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+// Why a call failed.
+enum PostmarkFailure is Error = (
+    // The outcome is unknown: no answer in time, a lost connection or a 5xx.
+    // The message may have been sent; look it up with sent() before sending
+    // again. Never resent by this package.
+    unknown(reason is string),
+    // HTTP 429: too many requests; nothing was sent.
+    rate_limited,
+    // HTTP 401: a missing or wrong server token.
+    unauthorized,
+    // HTTP 422: Postmark refused the message, with its error code (300 an
+    // invalid request, 400 an unverified sender, 406 an inactive recipient,
+    // 1101 an unknown template, …) and message; nothing was sent.
+    rejected(code is int, message is string),
+    // Any other failed status.
+    api(status is int, code is int, message is string),
+    // An answer that is not what the API documents, or a message this
+    // package refuses to send.
+    malformed(reason is string)
+);
+
+// The client of one Postmark server.
+object Postmark {
+    has token, base is string;
+    has client is Exchanging;
+    has timeout is Duration;
+    has clock is Timing;
+
+    // The server's API token at base (https://api.postmarkapp.com); a call
+    // without an answer within timeout has an unknown outcome. The token
+    // POSTMARK_API_TEST makes Postmark accept and check requests without
+    // delivering anything.
+    Postmark(
+        token is string,
+        base is string = "https://api.postmarkapp.com",
+        client is Exchanging = HttpClient(),
+        timeout is Duration = Duration(seconds: 30.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm token != "" else throw PostmarkFailure.malformed("an empty server token");
+        self.token = token;
+        self.base = base;
+        self.client = client;
+        self.timeout = timeout;
+        self.clock = clock;
+    }
+
+    // Sends email once.
+    async send(email is Outgoing) is SentEmail {
+        let answer = await self.exchanged(
+            Request(
+                url: base + email.path(),
+                method: Method.post,
+                content: JsonBody(email.json()),
+                headers: self.headers()
+            )
+        );
+        SentEmail(answer);
+    }
+
+    // The messages sent lately that match: a recipient, a tag and metadata
+    // fields, each optional; at most count of them, newest first.
+    async sent(
+        recipient is string = "",
+        tag is string = "",
+        metadata is @MetadataField = [],
+        count is int = 50
+    ) is @SentMessage {
+        let filters is @QueryParameter = [
+            QueryParameter("count", count.string()),
+            QueryParameter("offset", "0")
+        ];
+        let by_recipient is @QueryParameter = if recipient == "": [] else: [
+            QueryParameter("recipient", recipient)
+        ];
+        let by_tag is @QueryParameter = if tag == "": [] else: [QueryParameter("tag", tag)];
+        let by_metadata is @QueryParameter = metadata.map() -> field {
+            field.parameter();
+        };
+        let query = QueryParameters(entries: filters + by_recipient + by_tag + by_metadata)
+            .string();
+        let answer = await self.exchanged(
+            Request(
+                url: base + "/messages/outbound?" + query,
+                method: Method.get,
+                headers: self.headers()
+            )
+        );
+        confirm answer.has("Messages") && answer.get("Messages").kind() == JsonKind.array_value
+            else throw PostmarkFailure.malformed("a search answer without Messages");
+        answer.list("Messages").map() -> found {
+            SentMessage(found);
+        };
+    }
+
+    hidden headers() is Headers {
+        Headers(
+            entries: [
+                Header(name: "X-Postmark-Server-Token", value: token),
+                Header(name: "Accept", value: "application/json")
+            ]
+        );
+    }
+
+    hidden async exchanged(request is Request) is Json {
+        let fetched = try {
+            await Within(origin: self.fetched(request), limit: timeout, clock: clock).outcome();
+        }
+        catch e is TimedOut {
+            throw PostmarkFailure.unknown("no answer within the timeout");
+        }
+        catch e is Error {
+            throw PostmarkFailure.unknown("the connection failed");
+        };
+        fetched.checked();
+    }
+
+    hidden async fetched(request is Request) is PostmarkAnswer {
+        let reply = await client.response(request);
+        PostmarkAnswer(status: StatusCode(reply::Head::status).number(), text: await reply.text());
+    }
+}
+
+// Something to send.
+role Outgoing {
+    // The API path it is posted to.
+    path() is string;
+
+    // The request body.
+    json() is Json;
+}
+
+// A metadata field: a name and a value Postmark keeps with the message and
+// returns in its webhooks and searches.
+object MetadataField {
+    has name, value is string;
+
+    // value under name.
+    MetadataField(name is string, value is string) {
+        confirm name != "" else throw PostmarkFailure.malformed("a metadata field needs a name");
+        self.name = name;
+        self.value = value;
+    }
+
+    // The member of Metadata.
+    field() is JsonField {
+        JsonField(name, value);
+    }
+
+    // The search parameter.
+    parameter() is QueryParameter {
+        QueryParameter("metadata_" + name, value);
+    }
+}
+
+// An extra header of the message.
+object MailHeader {
+    has name, value is string;
+
+    // The header name: value.
+    MailHeader(name is string, value is string) {
+        self.name = name;
+        self.value = value;
+    }
+
+    // Its JSON.
+    json() is Json {
+        Json(JsonField("Name", name), JsonField("Value", value));
+    }
+}
+
+// A file attached to a message.
+object Attachment {
+    has name, content_type, content_id is string;
+    has bytes is @byte;
+
+    // bytes named name, of content_type; content_id ("cid:…") makes it an
+    // inline image the HTML can reference.
+    Attachment(name is string, bytes is @byte, content_type is string, content_id is string = "") {
+        confirm name != "" && content_type != ""
+            else throw PostmarkFailure.malformed("an attachment needs a name and a content type");
+        self.name = name;
+        self.bytes = bytes;
+        self.content_type = content_type;
+        self.content_id = content_id;
+    }
+
+    // Its JSON, the content in base64.
+    json() is Json {
+        let base_fields is @JsonField = [
+            JsonField("Name", name),
+            JsonField("Content", Base64Encoded(bytes).string()),
+            JsonField("ContentType", content_type)
+        ];
+        let inline is @JsonField = if content_id == "": [] else: [
+            JsonField("ContentID", content_id)
+        ];
+        Json(fields: base_fields + inline);
+    }
+}
+
+// What every message has besides its content: who, the tag, the stream,
+// headers, metadata and attachments.
+object Envelope {
+    has from, to, cc, bcc, reply_to, tag, stream is string;
+    has headers is @MailHeader;
+    has metadata is @MetadataField;
+    has attachments is @Attachment;
+    has track_opens is bool;
+
+    // from to (one address or several, comma separated); the rest optional.
+    Envelope(
+        from is string,
+        to is string,
+        cc is string = "",
+        bcc is string = "",
+        reply_to is string = "",
+        tag is string = "",
+        stream is string = "outbound",
+        headers is @MailHeader = [],
+        metadata is @MetadataField = [],
+        attachments is @Attachment = [],
+        track_opens is bool = false
+    ) {
+        confirm from != "" && to != ""
+            else throw PostmarkFailure.malformed("a message needs from and to");
+        self.from = from;
+        self.to = to;
+        self.cc = cc;
+        self.bcc = bcc;
+        self.reply_to = reply_to;
+        self.tag = tag;
+        self.stream = stream;
+        self.headers = headers;
+        self.metadata = metadata;
+        self.attachments = attachments;
+        self.track_opens = track_opens;
+    }
+
+    // The envelope's fields of the request body.
+    fields() is @JsonField {
+        let addressed is @JsonField = [JsonField("From", from), JsonField("To", to)];
+        let optional is @JsonField = [
+            JsonField("Cc", cc),
+            JsonField("Bcc", bcc),
+            JsonField("ReplyTo", reply_to),
+            JsonField("Tag", tag)
+        ].filter() -> field {
+            field::Member::value.text() != "";
+        };
+        let streamed is @JsonField = [JsonField("MessageStream", stream)];
+        let headed is @JsonField = if headers.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("Headers", Json(items: headers.map() -> header {
+                header.json();
+            }))];
+        };
+        let described is @JsonField = if metadata.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("Metadata", Json(fields: metadata.map() -> field {
+                field.field();
+            }))];
+        };
+        let attached is @JsonField = if attachments.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("Attachments", Json(items: attachments.map() -> attachment {
+                attachment.json();
+            }))];
+        };
+        let tracked is @JsonField = if track_opens: [JsonField("TrackOpens", true)] else: [];
+        addressed + optional + streamed + headed + described + attached + tracked;
+    }
+}
+
+// A message with its own subject and body: text, HTML or both.
+object Email does Outgoing {
+    has envelope is Envelope;
+    has subject, text, html is string;
+
+    // A message from from to to; text and html are the two bodies, at least
+    // one of them given. The other envelope fields are as in Envelope.
+    Email(
+        from is string,
+        to is string,
+        subject is string,
+        text is string = "",
+        html is string = "",
+        cc is string = "",
+        bcc is string = "",
+        reply_to is string = "",
+        tag is string = "",
+        stream is string = "outbound",
+        headers is @MailHeader = [],
+        metadata is @MetadataField = [],
+        attachments is @Attachment = [],
+        track_opens is bool = false
+    ) {
+        confirm text != "" || html != ""
+            else throw PostmarkFailure.malformed("a message needs text or html");
+        envelope = Envelope(
+            from: from,
+            to: to,
+            cc: cc,
+            bcc: bcc,
+            reply_to: reply_to,
+            tag: tag,
+            stream: stream,
+            headers: headers,
+            metadata: metadata,
+            attachments: attachments,
+            track_opens: track_opens
+        );
+        self.subject = subject;
+        self.text = text;
+        self.html = html;
+    }
+
+    // The API path.
+    path() is string {
+        "/email";
+    }
+
+    // The request body.
+    json() is Json {
+        let bodies is @JsonField = [
+            JsonField("Subject", subject),
+            JsonField("TextBody", text),
+            JsonField("HtmlBody", html)
+        ].filter() -> field {
+            field::Member::value.text() != "";
+        };
+        let addressed = envelope.fields();
+        Json(fields: addressed.slice(0, 2) + bodies + addressed.slice(2, addressed.size()));
+    }
+}
+
+// A message made from a template stored in Postmark, by its alias or id.
+object TemplateEmail does Outgoing {
+    has envelope is Envelope;
+    has alias is string;
+    has id is int;
+    has model is Json;
+
+    // The template alias with model, from from to to; the other envelope
+    // fields are as in Envelope.
+    TemplateEmail(
+        from is string,
+        to is string,
+        template_alias is string,
+        model is Json,
+        tag is string = "",
+        stream is string = "outbound",
+        metadata is @MetadataField = [],
+        attachments is @Attachment = []
+    ) {
+        confirm template_alias != ""
+            else throw PostmarkFailure.malformed("an empty template alias");
+        envelope = Envelope(
+            from: from,
+            to: to,
+            tag: tag,
+            stream: stream,
+            metadata: metadata,
+            attachments: attachments
+        );
+        alias = template_alias;
+        id = 0;
+        self.model = model;
+    }
+
+    // The template with the numeric id template_id.
+    TemplateEmail(
+        from is string,
+        to is string,
+        template_id is int,
+        model is Json,
+        tag is string = "",
+        stream is string = "outbound",
+        metadata is @MetadataField = [],
+        attachments is @Attachment = []
+    ) {
+        confirm template_id > 0
+            else throw PostmarkFailure.malformed("a template id must be positive");
+        envelope = Envelope(
+            from: from,
+            to: to,
+            tag: tag,
+            stream: stream,
+            metadata: metadata,
+            attachments: attachments
+        );
+        alias = "";
+        id = template_id;
+        self.model = model;
+    }
+
+    // The API path.
+    path() is string {
+        "/email/withTemplate";
+    }
+
+    // The request body.
+    json() is Json {
+        let named is @JsonField = if alias != "": [JsonField("TemplateAlias", alias)] else: [
+            JsonField("TemplateId", id)
+        ];
+        Json(fields: named + [JsonField("TemplateModel", model)] + envelope.fields());
+    }
+}
+
+// What Postmark answered to a send.
+object SentEmail {
+    has json is Json;
+
+    // The answer.
+    SentEmail(json is Json) {
+        confirm json.has("MessageID")
+            else throw PostmarkFailure.malformed("a send answer without MessageID");
+        self.json = json;
+    }
+
+    // Postmark's id of the message: it names the message in webhooks and searches.
+    message_id() is string {
+        json.text("MessageID");
+    }
+
+    // Who it went to.
+    to() is string {
+        MailText(json).of("To");
+    }
+
+    // When Postmark took it, as Postmark wrote it (ISO 8601).
+    submitted_at() is string {
+        MailText(json).of("SubmittedAt");
+    }
+}
+
+// A message found by sent().
+object SentMessage {
+    has json is Json;
+
+    // The message of a search answer.
+    SentMessage(json is Json) {
+        confirm json.has("MessageID")
+            else throw PostmarkFailure.malformed("a found message without MessageID");
+        self.json = json;
+    }
+
+    // Postmark's id.
+    message_id() is string {
+        json.text("MessageID");
+    }
+
+    // Its status (Sent, Queued, Processed, …).
+    status() is string {
+        MailText(json).of("Status");
+    }
+
+    // Its subject.
+    subject() is string {
+        MailText(json).of("Subject");
+    }
+
+    // Its recipients.
+    recipients() is @string {
+        if json.has("Recipients") && json.get("Recipients").kind() == JsonKind.array_value {
+            json.list("Recipients").map() -> address {
+                address.text();
+            };
+        }
+        else {
+            [];
+        }
+    }
+
+    // When Postmark received it.
+    received_at() is string {
+        MailText(json).of("ReceivedAt");
+    }
+}
+
+// What a webhook says happened.
+enum MailEventKind = (
+    // Delivered to the receiving server.
+    delivery,
+    // Bounced: bounce_type(), and inactive() when Postmark stopped sending to the address.
+    bounce,
+    // The recipient marked it as spam.
+    spam_complaint,
+    // Opened (when tracked).
+    open,
+    // A link was clicked (when tracked).
+    click,
+    // The recipient's subscription changed.
+    subscription_change,
+    // A record type this package does not know.
+    other
+);
+
+// Why a webhook delivery was refused.
+enum WebhookFailure is Error = (
+    // The Authorization header is not the endpoint's credentials.
+    unauthorized,
+    // A body that is not a Postmark webhook record.
+    malformed(reason is string)
+);
+
+// Checks webhook deliveries of one endpoint. Postmark does not sign its
+// webhooks: give the webhook URL Basic credentials
+// (https://user:password@your.host/…) and check them here; restrict the
+// endpoint to Postmark's IP ranges where you can.
+object PostmarkWebhook {
+    has expected is @byte;
+
+    // The endpoint's Basic credentials; the password at least 16 characters.
+    PostmarkWebhook(user is string, password is string) {
+        confirm user != "" && !user.contains(":") && password.length() >= 16
+            else throw WebhookFailure.malformed(
+                "a webhook needs a user and a password of 16 characters or more"
+            );
+        expected = Utf8Encoded(
+            "Basic " + Base64Encoded(Utf8Encoded(user + ":" + password).bytes()).string()
+        ).bytes();
+    }
+
+    // The event of a delivery: authorization is the Authorization header (""
+    // when absent), body the request body.
+    event(authorization is string, body is @byte) is MailEvent {
+        let given = Utf8Encoded(authorization).bytes();
+        confirm given.size() == expected.size() && ConstantTimeEqual(given, expected).matches()
+            else throw WebhookFailure.unauthorized;
+        let parsed = try {
+            ParsedJson(body).root();
+        }
+        catch e is Error {
+            throw WebhookFailure.malformed("a body that is not JSON");
+        };
+        MailEvent(parsed);
+    }
+}
+
+// One webhook record.
+object MailEvent {
+    has json is Json;
+
+    // The record.
+    MailEvent(json is Json) {
+        confirm json.kind() == JsonKind.object_value
+            && json.has("RecordType")
+            && json.has("MessageID")
+            else throw WebhookFailure.malformed("a record without RecordType or MessageID");
+        self.json = json;
+    }
+
+    // What happened.
+    kind() is MailEventKind {
+        let type = self.record_type();
+        if type == "Delivery" {
+            MailEventKind.delivery;
+        }
+        else if type == "Bounce" {
+            MailEventKind.bounce;
+        }
+        else if type == "SpamComplaint" {
+            MailEventKind.spam_complaint;
+        }
+        else if type == "Open" {
+            MailEventKind.open;
+        }
+        else if type == "Click" {
+            MailEventKind.click;
+        }
+        else if type == "SubscriptionChange" {
+            MailEventKind.subscription_change;
+        }
+        else {
+            MailEventKind.other;
+        }
+    }
+
+    // The RecordType as Postmark names it.
+    record_type() is string {
+        MailText(json).of("RecordType");
+    }
+
+    // The message it is about (SentEmail.message_id()).
+    message_id() is string {
+        MailText(json).of("MessageID");
+    }
+
+    // The address it is about.
+    recipient() is string {
+        let read = MailText(json);
+        if read.of("Recipient") != "": read.of("Recipient") else: read.of("Email");
+    }
+
+    // When it happened, as Postmark wrote it.
+    at() is string {
+        let read = MailText(json);
+        let times is @string = ["DeliveredAt", "BouncedAt", "ReceivedAt", "ChangedAt"]
+            .map() -> name {
+                read.of(name);
+            }
+            .filter() -> time {
+                time != "";
+            };
+        if times.size() > 0: times[0] else: "";
+    }
+
+    // The bounce type (HardBounce, SoftBounce, Transient, …), or "".
+    bounce_type() is string {
+        MailText(json).of("Type");
+    }
+
+    // Whether Postmark deactivated the address after this bounce.
+    inactive() is bool {
+        json.maybe("Inactive").boolean() else false;
+    }
+
+    // Postmark's description of a bounce, or "".
+    description() is string {
+        MailText(json).of("Description");
+    }
+
+    // The receiving server's details, or "".
+    details() is string {
+        MailText(json).of("Details");
+    }
+
+    // The message's tag, or "".
+    tag() is string {
+        MailText(json).of("Tag");
+    }
+
+    // A metadata field of the message, or "".
+    metadata(name is string) is string {
+        if json.has("Metadata") && json.get("Metadata").kind() == JsonKind.object_value {
+            MailText(json.get("Metadata")).of(name);
+        }
+        else {
+            "";
+        }
+    }
+
+    // A key that names this record, for deduplication: Postmark may deliver a
+    // record more than once.
+    key() is string {
+        let id = if json.has("ID"): json.get("ID").string() else: "";
+        self.record_type() + ":" + self.message_id() + ":" + self.recipient() + ":" + self.at() +
+            ":" + id;
+    }
+
+    // The record as sent.
+    json() is Json {
+        json;
+    }
+}
+
+// The keys of the records processed so far, the last capacity of them. It
+// lives in memory: a service with several instances or restarts records
+// keys in its database instead.
+object ProcessedMailEvents {
+    has capacity is int;
+    has keys is Atomic<@string>;
+
+    // Remembers the last capacity keys.
+    ProcessedMailEvents(capacity is int = 10000) {
+        confirm capacity > 0 else throw WebhookFailure.malformed("capacity must be positive");
+        self.capacity = capacity;
+        let none_yet is @string = [];
+        keys = Atomic(none_yet);
+    }
+
+    // Whether event is new; a new one is recorded at once.
+    first(event is MailEvent) is bool {
+        let known = keys.value();
+        if known.contains(event.key()) {
+            return false;
+        }
+        let kept = if known.size() >= capacity: known.slice(
+            known.size() - capacity + 1,
+            known.size()
+        ) else: known;
+        keys.replace(kept + [event.key()]);
+        true;
+    }
+
+    // Forgets event, so its next delivery is processed: for work that failed.
+    forget(event is MailEvent) is void {
+        keys.replace(keys.value().filter() -> key {
+            key != event.key();
+        });
+    }
+}
+
+// What to do with each new record.
+role MailEventHandling {
+    // Processes event; a throw makes the endpoint answer 500, so Postmark
+    // delivers it again. Keep it short.
+    async handled(event is MailEvent) is void;
+}
+
+// A webhook endpoint: 401 to a delivery without the credentials, 400 to a
+// body that is not a record, 200 at once to a record already processed, and
+// otherwise the record to events and 200 (500 when it throws).
+object PostmarkWebhookHandling does Handling {
+    has webhook is PostmarkWebhook;
+    has events is MailEventHandling;
+    has processed is ProcessedMailEvents;
+
+    // Deliveries checked by webhook, deduplicated by processed, given to events.
+    PostmarkWebhookHandling(
+        webhook is PostmarkWebhook,
+        events is MailEventHandling,
+        processed is ProcessedMailEvents = ProcessedMailEvents()
+    ) {
+        self.webhook = webhook;
+        self.events = events;
+        self.processed = processed;
+    }
+
+    // Answers one delivery.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.bytes(1048576);
+        let authorization = request::Head::headers.maybe("Authorization").text() else "";
+        let checked = try {
+            webhook.event(authorization, body);
+            "";
+        }
+        catch WebhookFailure.unauthorized {
+            "unauthorized";
+        }
+        catch WebhookFailure.malformed(_reason) {
+            "malformed";
+        };
+        if checked == "unauthorized" {
+            return self.answered(401, "unauthorized");
+        }
+        if checked == "malformed" {
+            return self.answered(400, "malformed");
+        }
+        let event = webhook.event(authorization, body);
+        if !processed.first(event) {
+            return self.answered(200, "duplicate");
+        }
+        let failed = try {
+            await events.handled(event);
+            false;
+        }
+        catch e is Error {
+            true;
+        };
+        if failed {
+            processed.forget(event);
+            return self.answered(500, "failed");
+        }
+        self.answered(200, "ok");
+    }
+
+    hidden answered(status is int, text is string) is HandlingResult {
+        ResponseHandling(Response(status: StatusCode(status).status(), content: TextBody(text)));
+    }
+}
+
+hidden object PostmarkAnswer {
+    has status is int;
+    has text is string;
+
+    PostmarkAnswer(status is int, text is string) {
+        self.status = status;
+        self.text = text;
+    }
+
+    // The answer's JSON, or the failure it is.
+    checked() is Json {
+        if status >= 500 {
+            throw PostmarkFailure.unknown("HTTP " + status.string());
+        }
+        if status == 429 {
+            throw PostmarkFailure.rate_limited;
+        }
+        if status == 401 {
+            throw PostmarkFailure.unauthorized;
+        }
+        let body = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            Json();
+        };
+        let fine = status >= 200 && status < 300;
+        confirm !fine || body.kind() == JsonKind.object_value
+            else throw PostmarkFailure.malformed("an answer that is not a JSON object");
+        let code = if body.kind() == JsonKind.object_value: body.maybe("ErrorCode")
+            .int() else 0 else: 0;
+        let message = if body.kind() == JsonKind.object_value {
+            body.maybe("Message").text() else "HTTP " + status.string();
+        }
+        else {
+            "HTTP " + status.string();
+        };
+        if fine && code == 0 {
+            return body;
+        }
+        if status == 422 {
+            throw PostmarkFailure.rejected(code, message);
+        }
+        throw PostmarkFailure.api(status, code, message);
+    }
+}
+
+// A string member of an object, or "" when it is absent, null or not a string.
+hidden object MailText {
+    has json is Json;
+
+    MailText(json is Json) {
+        self.json = json;
+    }
+
+    of(name is string) is string {
+        if json.kind() == JsonKind.object_value
+            && json.has(name)
+            && json.get(name).kind() == JsonKind.string_value {
+            json.text(name);
+        }
+        else {
+            "";
+        }
+    }
+}
+
+test "a message says what Postmark reads" {
+    let email = Email(
+        from: "Shop <shop@example.com>",
+        to: "ada@example.com",
+        subject: "Your order",
+        text: "Thanks!",
+        html: "<p>Thanks!</p>",
+        tag: "receipt",
+        headers: [MailHeader(name: "X-Order", value: "7")],
+        metadata: [MetadataField(name: "send_id", value: "s-7")],
+        attachments: [
+            Attachment(name: "r.txt", bytes: Utf8Encoded("hi").bytes(), content_type: "text/plain")
+        ]
+    );
+    test.is(
+        email.json().string(),
+        "{\"From\":\"Shop <shop@example.com>\",\"To\":\"ada@example.com\",\"Subject\":\"Your order\",\"TextBody\":\"Thanks!\",\"HtmlBody\":\"<p>Thanks!</p>\",\"Tag\":\"receipt\",\"MessageStream\":\"outbound\",\"Headers\":[{\"Name\":\"X-Order\",\"Value\":\"7\"}],\"Metadata\":{\"send_id\":\"s-7\"},\"Attachments\":[{\"Name\":\"r.txt\",\"Content\":\"aGk=\",\"ContentType\":\"text/plain\"}]}"
+    );
+    test.is(
+        TemplateEmail(
+            from: "shop@example.com",
+            to: "ada@example.com",
+            template_alias: "welcome",
+            model: ParsedJson("{\"name\":\"Ada\"}").root()
+        ).json().string(),
+        "{\"TemplateAlias\":\"welcome\",\"TemplateModel\":{\"name\":\"Ada\"},\"From\":\"shop@example.com\",\"To\":\"ada@example.com\",\"MessageStream\":\"outbound\"}"
+    );
+    test.throws(PostmarkFailure) {
+        Email(from: "a@example.com", to: "b@example.com", subject: "empty");
+    };
+}
+
+test "webhook records are checked and read" {
+    let webhook = PostmarkWebhook(user: "postmark", password: "a-long-webhook-password");
+    let authorization = "Basic " + Base64Encoded(
+        Utf8Encoded("postmark:a-long-webhook-password").bytes()
+    ).string();
+    let bounce = webhook.event(
+        authorization,
+        Utf8Encoded(
+            "{\"RecordType\":\"Bounce\",\"ID\":42,\"Type\":\"HardBounce\",\"TypeCode\":1,\"MessageID\":\"m-1\",\"Email\":\"gone@example.com\",\"BouncedAt\":\"2026-12-11T10:00:00Z\",\"Description\":\"The server was unable to deliver your message\",\"Inactive\":true,\"Tag\":\"receipt\",\"Metadata\":{\"send_id\":\"s-7\"}}"
+        ).bytes()
+    );
+    test.ok(bounce.kind() == MailEventKind.bounce);
+    test.is(bounce.recipient(), "gone@example.com");
+    test.is(bounce.bounce_type(), "HardBounce");
+    test.ok(bounce.inactive());
+    test.is(bounce.metadata("send_id"), "s-7");
+    test.is(bounce.key(), "Bounce:m-1:gone@example.com:2026-12-11T10:00:00Z:42");
+    let delivery = MailEvent(
+        ParsedJson(
+            "{\"RecordType\":\"Delivery\",\"MessageID\":\"m-2\",\"Recipient\":\"ada@example.com\",\"DeliveredAt\":\"2026-12-11T10:01:00Z\",\"Details\":\"250 OK\"}"
+        ).root()
+    );
+    test.ok(delivery.kind() == MailEventKind.delivery);
+    test.is(delivery.at() + " " + delivery.details(), "2026-12-11T10:01:00Z 250 OK");
+    test.ok(
+        MailEvent(ParsedJson("{\"RecordType\":\"Sparkle\",\"MessageID\":\"m\"}").root()).kind() ==
+            MailEventKind.other
+    );
+    let refused = (header is string) is string {
+        try {
+            webhook.event(header, Utf8Encoded("{}").bytes());
+            "accepted";
+        }
+        catch WebhookFailure.unauthorized {
+            "unauthorized";
+        }
+        catch WebhookFailure.malformed(reason) {
+            reason;
+        };
+    };
+    test.is(refused(""), "unauthorized");
+    test.is(refused(authorization + "x"), "unauthorized");
+    test.is(refused(authorization), "a record without RecordType or MessageID");
+    test.throws(WebhookFailure) {
+        PostmarkWebhook(user: "postmark", password: "short");
+    };
+}
