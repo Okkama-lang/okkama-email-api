@@ -1,0 +1,59 @@
+module quickstart;
+
+// Sends one transactional message through Postmark and prints its message
+// id. When the outcome is unknown, it looks the message up by its send_id
+// instead of sending again. POSTMARK_SERVER_TOKEN is the server token
+// (POSTMARK_API_TEST checks requests without delivering); POSTMARK_FROM a
+// confirmed sender; POSTMARK_API_BASE another endpoint (the tests' fake).
+// The recipient is the first argument.
+
+import "pkg/mailapi/src/postmark" take Postmark, Email, MetadataField, PostmarkFailure;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let postmark = Postmark(
+        token: environment.text("POSTMARK_SERVER_TOKEN"),
+        base: environment.maybe("POSTMARK_API_BASE").text() else "https://api.postmarkapp.com",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let to = if arguments.size() > 0: arguments[0] else: "ada@example.com";
+    // One id per message, kept with whatever the message is about.
+    let send_id = "welcome-" + to;
+    let email = Email(
+        from: environment.maybe("POSTMARK_FROM").text() else "shop@example.com",
+        to: to,
+        subject: "Welcome",
+        text: "Thanks for signing up.",
+        html: "<p>Thanks for signing up.</p>",
+        tag: "welcome",
+        metadata: [MetadataField(name: "send_id", value: send_id)]
+    );
+    let out = Stdout();
+    try {
+        let sent = await postmark.send(email);
+        out.writeln("sent ", sent.message_id(), " to ", sent.to());
+        0;
+    }
+    catch PostmarkFailure.unknown(reason) {
+        // Never send again blindly: ask Postmark whether it went out.
+        let found = await postmark.sent(metadata: [MetadataField(name: "send_id", value: send_id)]);
+        if found.size() > 0 {
+            out.writeln("sent ", found[0].message_id(), " (confirmed after: ", reason, ")");
+            0;
+        }
+        else {
+            Stderr().writeln("not found after ", reason, "; decide before sending again");
+            2;
+        }
+    }
+    catch PostmarkFailure.rejected(code, message) {
+        Stderr().writeln("rejected (", code.string(), "): ", message);
+        1;
+    };
+}

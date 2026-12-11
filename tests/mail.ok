@@ -1,0 +1,343 @@
+module mail_suite;
+
+// The client against the fake of tests/fake.ok on 127.0.0.1: sends with
+// attachments, templates, refusals, a 5xx and a timeout that are never
+// resent but looked up, and a webhook endpoint with duplicate deliveries,
+// wrong credentials and failed work. No real token and no network beyond
+// 127.0.0.1.
+
+import "fake" take FakePostmark;
+import "pkg/mailapi/src/postmark" take Postmark, Email, TemplateEmail, Attachment, MetadataField,
+    PostmarkFailure, PostmarkWebhook, PostmarkWebhookHandling, MailEventHandling, MailEvent,
+    MailEventKind;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/handler" take Handling;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "net/tcp" take TcpListening;
+import "json" take ParsedJson;
+import "encoding/base64" take Base64Encoded;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+hidden object Fixture {
+    has server is HttpServer;
+    has api is FakePostmark;
+
+    Fixture(server is HttpServer, api is FakePostmark) {
+        self.server = server;
+        self.api = api;
+    }
+
+    postmark(token is string, timeout is Duration) is Postmark {
+        Postmark(
+            token: token,
+            base: "http://127.0.0.1:" + server::Local::port.string(),
+            client: HttpClient(endpoints: LoopbackEndpoints()),
+            timeout: timeout
+        );
+    }
+
+    postmark() is Postmark {
+        self.postmark("server-token", Duration(seconds: 10.rat()));
+    }
+
+    api() is FakePostmark {
+        api;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Servers {
+    Servers();
+
+    async started(handling is Handling) is HttpServer {
+        HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: handling,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+    }
+
+    async fake() is Fixture {
+        let api = FakePostmark(SystemClock());
+        Fixture(server: await self.started(api), api: api);
+    }
+}
+
+hidden object Letters {
+    Letters();
+
+    plain(to is string, subject is string, send_id is string) is Email {
+        Email(
+            from: "shop@example.com",
+            to: to,
+            subject: subject,
+            text: "Thanks!",
+            tag: "receipt",
+            metadata: [MetadataField(name: "send_id", value: send_id)]
+        );
+    }
+
+    async outcome(postmark is Postmark, email is Email) is string {
+        try {
+            (await postmark.send(email)).message_id();
+        }
+        catch PostmarkFailure.unknown(reason) {
+            "unknown (" + reason + ")";
+        }
+        catch PostmarkFailure.rate_limited {
+            "rate_limited";
+        }
+        catch PostmarkFailure.unauthorized {
+            "unauthorized";
+        }
+        catch PostmarkFailure.rejected(code, message) {
+            "rejected " + code.string() + " " + message;
+        }
+        catch PostmarkFailure.api(status, code, _message) {
+            "api " + status.string() + " " + code.string();
+        };
+    }
+}
+
+async test "a message with an attachment and a template message are sent" {
+    let fixture = await Servers().fake();
+    let postmark = fixture.postmark();
+    let sent = await postmark.send(
+        Email(
+            from: "shop@example.com",
+            to: "ada@example.com",
+            subject: "Your receipt",
+            text: "Thanks!",
+            html: "<p>Thanks!</p>",
+            attachments: [
+                Attachment(
+                    name: "receipt.txt",
+                    bytes: Utf8Encoded("paid").bytes(),
+                    content_type: "text/plain"
+                )
+            ]
+        )
+    );
+    test.is(sent.message_id(), "msg-1");
+    test.is(sent.to(), "ada@example.com");
+    test.ok(
+        fixture.api().posts()[0].contains(
+            "\"Attachments\":[{\"Name\":\"receipt.txt\",\"Content\":\"cGFpZA==\",\"ContentType\":\"text/plain\"}]"
+        )
+    );
+    let welcomed = await postmark.send(
+        TemplateEmail(
+            from: "shop@example.com",
+            to: "ada@example.com",
+            template_alias: "welcome",
+            model: ParsedJson("{\"name\":\"Ada\"}").root()
+        )
+    );
+    test.is(welcomed.message_id(), "msg-2");
+    let by_id = await postmark.send(
+        TemplateEmail(
+            from: "shop@example.com",
+            to: "ada@example.com",
+            template_id: 7,
+            model: ParsedJson("{}").root()
+        )
+    );
+    test.is(by_id.message_id(), "msg-3");
+    await fixture.close();
+}
+
+async test "refusals, a wrong token and rate limits are distinct failures" {
+    let fixture = await Servers().fake();
+    let letters = Letters();
+    test.is(
+        await letters.outcome(
+            fixture.postmark(),
+            letters.plain("inactive@example.com", "Hi", "s-1")
+        ),
+        "rejected 406 You tried to send to recipient(s) that have been marked as inactive."
+    );
+    test.is(
+        await letters.outcome(
+            fixture.postmark(),
+            Email(from: "unknown@example.com", to: "ada@example.com", subject: "Hi", text: "x")
+        ),
+        "rejected 400 The 'From' address you supplied is not a Sender Signature on your account."
+    );
+    test.is(
+        await letters.outcome(fixture.postmark(), letters.plain("ada@example.com", "rate", "s-2")),
+        "rate_limited"
+    );
+    test.is(
+        await letters.outcome(
+            fixture.postmark("wrong-token", Duration(seconds: 10.rat())),
+            letters.plain("ada@example.com", "Hi", "s-3")
+        ),
+        "unauthorized"
+    );
+    let unknown_template = try {
+        await fixture.postmark().send(
+            TemplateEmail(
+                from: "shop@example.com",
+                to: "ada@example.com",
+                template_alias: "nope",
+                model: ParsedJson("{}").root()
+            )
+        );
+        "sent";
+    }
+    catch PostmarkFailure.rejected(code, _message) {
+        "rejected " + code.string();
+    };
+    test.is(unknown_template, "rejected 1101");
+    await fixture.close();
+}
+
+async test "an unknown outcome is never resent; the search says whether it went out" {
+    let fixture = await Servers().fake();
+    let letters = Letters();
+    let hasty = fixture.postmark("server-token", Duration(seconds: rat(3, 10)));
+    test.is(
+        await letters.outcome(hasty, letters.plain("ada@example.com", "slow", "s-slow")),
+        "unknown (no answer within the timeout)"
+    );
+    // The message did go out: the search by its send_id finds it, so it is not sent again.
+    let found = await fixture.postmark().sent(
+        metadata: [MetadataField(name: "send_id", value: "s-slow")]
+    );
+    test.is(found.size(), 1);
+    test.is(found[0].recipients(), ["ada@example.com"]);
+    test.is(found[0].status(), "Sent");
+    // A 5xx is unknown too; this one did not go out, and the search says so.
+    test.is(
+        await letters.outcome(
+            fixture.postmark(),
+            letters.plain("ada@example.com", "boom", "s-boom")
+        ),
+        "unknown (HTTP 500)"
+    );
+    test.is(
+        (await fixture.postmark().sent(metadata: [MetadataField(name: "send_id", value: "s-boom")]))
+            .size(),
+        0
+    );
+    // Each was posted exactly once: nothing was resent.
+    test.is(
+        fixture.api().posts().filter() -> body {
+            body.contains("\"send_id\":\"s-slow\"") || body.contains("\"send_id\":\"s-boom\"");
+        }.size(),
+        2
+    );
+    test.is(
+        (await fixture.postmark().sent(recipient: "ada@example.com", tag: "receipt")).size(),
+        1
+    );
+    await fixture.close();
+}
+
+// Records the records it is given; fails the first time when told to.
+hidden object Recorder does MailEventHandling {
+    has seen is Atomic<@string>;
+    has failing is Atomic<bool>;
+
+    Recorder(failing is bool) {
+        let none_yet is @string = [];
+        seen = Atomic(none_yet);
+        self.failing = Atomic(failing);
+    }
+
+    async handled(event is MailEvent) is void {
+        if failing.value() {
+            failing.replace(false);
+            throw PostmarkFailure.malformed("the database is down");
+        }
+        let kind = if event.kind() == MailEventKind.bounce: "bounce" else: "delivery";
+        seen.replace(seen.value() + [kind + " " + event.message_id() + " " + event.recipient()]);
+    }
+
+    seen() is @string {
+        seen.value();
+    }
+}
+
+hidden object Delivery {
+    has port is int;
+
+    Delivery(port is int) {
+        self.port = port;
+    }
+
+    // Posts body with Basic user:password; the endpoint's status.
+    async status(body is string, user is string, password is string) is int {
+        let client = HttpClient(endpoints: LoopbackEndpoints());
+        let reply = await client.response(
+            Request(
+                url: "http://127.0.0.1:" + port.string() + "/postmark",
+                method: Method.post,
+                content: BytesBody(
+                    bytes: Utf8Encoded(body).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(
+                    Header(
+                        name: "Authorization",
+                        value: "Basic " +
+                            Base64Encoded(Utf8Encoded(user + ":" + password).bytes()).string()
+                    )
+                )
+            )
+        );
+        await reply.text();
+        StatusCode(reply::Head::status).number();
+    }
+}
+
+async test "a webhook endpoint processes each record once and refuses strangers" {
+    let recorder = Recorder(false);
+    let server = await Servers().started(
+        PostmarkWebhookHandling(
+            webhook: PostmarkWebhook(user: "postmark", password: "a-long-webhook-password"),
+            events: recorder
+        )
+    );
+    let delivery = Delivery(server::Local::port);
+    let bounce = "{\"RecordType\":\"Bounce\",\"ID\":42,\"Type\":\"HardBounce\",\"MessageID\":\"msg-1\",\"Email\":\"gone@example.com\",\"BouncedAt\":\"2026-12-11T10:00:00Z\",\"Inactive\":true}";
+    let delivered = "{\"RecordType\":\"Delivery\",\"MessageID\":\"msg-2\",\"Recipient\":\"ada@example.com\",\"DeliveredAt\":\"2026-12-11T10:01:00Z\"}";
+    test.is(await delivery.status(bounce, "postmark", "a-long-webhook-password"), 200);
+    test.is(await delivery.status(bounce, "postmark", "a-long-webhook-password"), 200);
+    test.is(await delivery.status(delivered, "postmark", "a-long-webhook-password"), 200);
+    test.is(recorder.seen(), ["bounce msg-1 gone@example.com", "delivery msg-2 ada@example.com"]);
+    test.is(await delivery.status(bounce, "postmark", "a-wrong-webhook-password"), 401);
+    test.is(await delivery.status("not json", "postmark", "a-long-webhook-password"), 400);
+    test.is(recorder.seen().size(), 2);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}
+
+async test "work that fails answers 500, and the redelivery is processed" {
+    let recorder = Recorder(true);
+    let server = await Servers().started(
+        PostmarkWebhookHandling(
+            webhook: PostmarkWebhook(user: "postmark", password: "a-long-webhook-password"),
+            events: recorder
+        )
+    );
+    let delivery = Delivery(server::Local::port);
+    let bounce = "{\"RecordType\":\"Bounce\",\"ID\":43,\"Type\":\"SoftBounce\",\"MessageID\":\"msg-3\",\"Email\":\"full@example.com\",\"BouncedAt\":\"2026-12-11T10:02:00Z\"}";
+    test.is(await delivery.status(bounce, "postmark", "a-long-webhook-password"), 500);
+    test.is(await delivery.status(bounce, "postmark", "a-long-webhook-password"), 200);
+    test.is(recorder.seen(), ["bounce msg-3 full@example.com"]);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}
