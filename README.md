@@ -11,7 +11,7 @@ A transactional email package for Okkama. Its first provider is [Postmark](https
 
 It is pure Okkama over std's HTTP client (0.7.5 or later).
 
-```okkama
+```typescript
 let postmark = Postmark(token: Environment().text("POSTMARK_SERVER_TOKEN"));
 let sent = await postmark.send(
     Email(from: "shop@example.com", to: "ada@example.com", subject: "Your receipt", text: "Thanks!")
